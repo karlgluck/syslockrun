@@ -315,3 +315,88 @@ fn a_normal_end_leaves_a_straggler_running() {
     assert_eq!(next.status.code(), Some(0));
     wait_for(&done);
 }
+
+#[cfg(windows)]
+#[test]
+fn status_shows_the_holder_and_the_waiter_and_then_nothing() {
+    let scratch = Scratch::new("status");
+    let marker = scratch.path("first-started");
+    let mut first = scratch.start(&with(
+        &["--alone", "a", "--share", "b", "--"],
+        &busy(&marker, 20),
+    ));
+    wait_for(&marker);
+    let mut second = scratch.start(&["--alone", "a", "--", "cmd", "/c", "exit 0"]);
+
+    // The waiter's record appears a moment after it starts.
+    let start = Instant::now();
+    let text = loop {
+        let out = scratch.run(&["status"]);
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.contains("waiting to have it alone") {
+            break text;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "no waiter in: {text}"
+        );
+        sleep(Duration::from_millis(100));
+    };
+    assert!(
+        text.contains(&format!("held alone by pid {}", first.id())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("shared by pid {}", first.id())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("alone: pid {}", second.id())),
+        "{text}"
+    );
+    assert!(text.contains("ping -n 21"), "the command is shown: {text}");
+
+    let out = scratch.run(&["status", "--json"]);
+    let json = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(json.contains("\"resources\"") && json.contains(&format!("\"pid\": {}", first.id())));
+
+    // A killed holder leaves its record behind; status must not believe it.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert!(second.wait().unwrap().success());
+    let out = scratch.run(&["status"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Nothing is held or waited for.\n"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn the_waiting_line_names_the_holder() {
+    let scratch = Scratch::new("named");
+    let marker = scratch.path("first-started");
+    let mut first = scratch.start(&with(&["--alone", "a", "--"], &busy(&marker, 20)));
+    wait_for(&marker);
+
+    let out = scratch.run(&[
+        "--timeout",
+        "1s",
+        "--alone",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(124));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(&format!("held alone by pid {}", first.id())),
+        "said: {said}"
+    );
+
+    first.kill().unwrap();
+    first.wait().unwrap();
+}
