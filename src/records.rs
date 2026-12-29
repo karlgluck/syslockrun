@@ -64,11 +64,12 @@ pub fn command_line(command: &[OsString]) -> String {
 }
 
 impl Record {
-    pub fn for_this_run(wants: &[Want], command: &[OsString]) -> Record {
+    /// This run's record; `command` says what it runs, or what it holds for.
+    pub fn for_this_run(wants: &[Want], command: String) -> Record {
         Record {
             pid: std::process::id(),
             wants: wants.to_vec(),
-            command: command_line(command),
+            command,
             cwd: std::env::current_dir()
                 .map(|dir| dir.display().to_string())
                 .unwrap_or_default(),

@@ -599,3 +599,209 @@ fn doctor_exits_1_when_a_check_fails() {
         "{text}"
     );
 }
+
+/// Starts `hold` and reads its one line. The child keeps its end of the pipe open.
+#[cfg(windows)]
+fn start_hold(scratch: &Scratch, args: &[&str]) -> (Child, String) {
+    use std::io::{BufRead, BufReader};
+    let mut child = scratch
+        .tool(&with_strs(&["hold"], args))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    (child, line.trim().to_string())
+}
+
+#[cfg(windows)]
+fn with_strs<'a>(head: &[&'a str], tail: &[&'a str]) -> Vec<&'a str> {
+    head.iter().chain(tail).copied().collect()
+}
+
+#[cfg(windows)]
+#[test]
+fn hold_says_when_it_holds_and_keeps_the_lock_until_it_is_ended() {
+    let scratch = Scratch::new("hold");
+    let me = std::process::id().to_string();
+    let (mut held, line) = start_hold(
+        &scratch,
+        &[
+            "--alone",
+            "a",
+            "--share",
+            "b",
+            "--owner",
+            &me,
+            "--note",
+            "full tier",
+        ],
+    );
+    assert_eq!(line, "held a:alone,b:share");
+
+    let out = scratch.run(&[
+        "--timeout",
+        "0",
+        "--share",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(124));
+    let out = scratch.run(&["status"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!("held alone by pid {}", held.id()))
+            && text.contains(&format!("full tier (held for pid {me})")),
+        "{text}"
+    );
+
+    held.kill().unwrap();
+    held.wait().unwrap();
+    let out = scratch.run(&[
+        "--timeout",
+        "5s",
+        "--alone",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[cfg(windows)]
+#[test]
+fn hold_lets_go_when_its_owner_ends() {
+    let scratch = Scratch::new("hold-owner");
+    let marker = scratch.path("owner-started");
+    let owner_command = busy(&marker, 3);
+    let mut owner = Command::new(&owner_command[0])
+        .args(&owner_command[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&marker);
+    let (mut held, line) = start_hold(
+        &scratch,
+        &["--alone", "a", "--owner", &owner.id().to_string()],
+    );
+    assert_eq!(line, "held a:alone");
+
+    owner.wait().unwrap();
+    assert_eq!(held.wait().unwrap().code(), Some(0));
+    let out = scratch.run(&[
+        "--timeout",
+        "0",
+        "--alone",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+/// With no owner named, the owner is whatever started `hold`: here a shell that leaves it
+/// running behind and ends.
+#[cfg(windows)]
+#[test]
+fn hold_is_owned_by_the_process_that_started_it() {
+    let scratch = Scratch::new("hold-parent");
+    let tool = env!("CARGO_BIN_EXE_syslockrun");
+    let script = scratch.path("leave.bat");
+    fs::write(
+        &script,
+        format!(
+            "@echo off\r\nstart /b \"\" \"{tool}\" hold --alone a\r\nping -n 3 127.0.0.1 >nul\r\n"
+        ),
+    )
+    .unwrap();
+    let mut shell = Command::new("cmd")
+        .args(["/c", script.to_str().unwrap()])
+        .env("SYSLOCKRUN_DIR", &scratch.0)
+        .env_remove("SYSLOCKRUN_HELD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Held while the shell lives...
+    let start = Instant::now();
+    loop {
+        let out = scratch.run(&[
+            "--timeout",
+            "0",
+            "--alone",
+            "a",
+            "--",
+            "cmd",
+            "/c",
+            "exit 0",
+        ]);
+        if out.status.code() == Some(124) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "hold never took the lock"
+        );
+        sleep(Duration::from_millis(50));
+    }
+    // ...and free once it has ended.
+    shell.wait().unwrap();
+    let out = scratch.run(&[
+        "--timeout",
+        "5s",
+        "--alone",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[cfg(windows)]
+#[test]
+fn hold_for_a_process_that_is_not_running_holds_nothing() {
+    let scratch = Scratch::new("hold-nobody");
+    let out = scratch.run(&["hold", "--alone", "a", "--owner", "4294967294"]);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(out.stdout.is_empty());
+    let out = scratch.run(&[
+        "--timeout",
+        "0",
+        "--alone",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[cfg(windows)]
+#[test]
+fn hold_times_out_like_a_run() {
+    let scratch = Scratch::new("hold-timeout");
+    let me = std::process::id().to_string();
+    let (mut first, _) = start_hold(&scratch, &["--alone", "a", "--owner", &me]);
+    let out = scratch.run(&["hold", "--alone", "a", "--owner", &me, "--timeout", "1s"]);
+    assert_eq!(out.status.code(), Some(124));
+    assert!(out.stdout.is_empty(), "nothing is said to be held");
+    first.kill().unwrap();
+    first.wait().unwrap();
+}

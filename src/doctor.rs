@@ -80,6 +80,13 @@ script can refuse to run without its lock, and a syslockrun started inside the c
 does not wait for what is already held. Two jobs that each start a second syslockrun for
 what the other holds will wait for ever: take everything in the outer call.
 
+A script that takes a lock, works and lets go, without one command to wrap, holds:
+  syslockrun hold --alone machine --note timing-tests
+It prints one line, 'held machine:alone', when it has the locks, then holds them until the
+process that started it ends (or --owner <pid>), or until it is ended itself. Start it with
+its output piped, read that line, do the work, then end it. Set SYSLOCKRUN_HELD to the
+list after 'held' so that anything the script starts through syslockrun does not wait.
+
 To limit how many share a resource, put this in config.toml in the lock folder:
   [limits]
   machine = 2
