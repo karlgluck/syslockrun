@@ -1,4 +1,5 @@
 mod config;
+mod doctor;
 mod held;
 mod job;
 mod lock;
@@ -24,6 +25,7 @@ Run a command while holding machine-wide named locks.
 Usage:
   syslockrun [--alone <name>]... [--share <name>]... [--timeout <time>] -- <command> [args]...
   syslockrun status [--json]
+  syslockrun doctor [--json]
   syslockrun --help
   syslockrun --version
 
@@ -44,6 +46,9 @@ the command, and frees them when the command ends.
 
 Commands:
   status            Show who holds and who waits for each resource. --json gives data.
+  doctor            Check that locking works here, show what is held, and print a guide
+                    to using syslockrun, with a block to paste into a project's
+                    instructions for agents. Start here. Exits 1 if a check fails.
 
 Examples:
   syslockrun --alone ubt --share machine -- build.bat   one build tool at a time
@@ -70,6 +75,9 @@ enum Parsed {
     Help,
     Version,
     Status {
+        json: bool,
+    },
+    Doctor {
         json: bool,
     },
     Run {
@@ -117,12 +125,17 @@ fn option_value(
 }
 
 fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
-    if args.first().is_some_and(|first| first == "status") {
-        return match &args[1..] {
-            [] => Ok(Parsed::Status { json: false }),
-            [flag] if flag == "--json" => Ok(Parsed::Status { json: true }),
-            _ => Err("status takes only --json".to_string()),
+    let named = args.first().and_then(|first| first.to_str());
+    if let Some(name @ ("status" | "doctor")) = named {
+        let json = match &args[1..] {
+            [] => false,
+            [flag] if flag == "--json" => true,
+            _ => return Err(format!("{name} takes only --json")),
         };
+        return Ok(match name {
+            "status" => Parsed::Status { json },
+            _ => Parsed::Doctor { json },
+        });
     }
     let mut wants = Vec::new();
     let mut timeout = None;
@@ -260,6 +273,26 @@ fn in_the_way(dir: &Path, want: &Want, me: u32, at: u64) -> (Vec<String>, Vec<u3
     (lines, pids)
 }
 
+fn show_doctor(json: bool) -> i32 {
+    let chosen = std::env::var_os("SYSLOCKRUN_DIR").is_some_and(|dir| !dir.is_empty());
+    let held_now = std::env::var(held::VARIABLE).unwrap_or_default();
+    // Tying this process shows whether a command could be tied; it changes nothing else.
+    let tie = job::Tie::new().map(|_| ()).map_err(|e| e.to_string());
+    let doctor = doctor::examine(&store_dir(), chosen, &held_now, tie, records::now());
+    if json {
+        match serde_json::to_string_pretty(&doctor) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("syslockrun: cannot write the findings: {e}");
+                return TOOL_FAILED;
+            }
+        }
+    } else {
+        print!("{}", doctor::text(&doctor));
+    }
+    if doctor.healthy() { 0 } else { 1 }
+}
+
 fn show_status(json: bool) -> i32 {
     let dir = store_dir();
     let limits = config::load(&dir).unwrap_or_else(|e| {
@@ -394,6 +427,7 @@ fn main() {
             0
         }
         Ok(Parsed::Status { json }) => show_status(json),
+        Ok(Parsed::Doctor { json }) => show_doctor(json),
         Ok(Parsed::Run {
             wants,
             timeout,
@@ -480,6 +514,15 @@ mod tests {
             Parsed::Status { json: true }
         );
         assert!(parse(args(&["status", "--yaml"])).is_err());
+        assert_eq!(
+            parse(args(&["doctor"])).unwrap(),
+            Parsed::Doctor { json: false }
+        );
+        assert_eq!(
+            parse(args(&["doctor", "--json"])).unwrap(),
+            Parsed::Doctor { json: true }
+        );
+        assert!(parse(args(&["doctor", "now"])).is_err());
     }
 
     #[test]

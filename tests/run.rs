@@ -542,3 +542,60 @@ fn a_config_file_that_cannot_be_understood_stops_the_run() {
         "{said}"
     );
 }
+
+#[test]
+fn doctor_checks_shows_and_explains() {
+    let scratch = Scratch::new("doctor");
+    let out = scratch.run(&["doctor"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    for part in [
+        "Checks",
+        "ok    locking",
+        "Nothing is held",
+        "How to use it",
+    ] {
+        assert!(text.contains(part), "missing {part:?} in:\n{text}");
+    }
+    // It leaves nothing behind in the lock folder.
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn doctor_gives_data_and_shows_what_is_held() {
+    let scratch = Scratch::new("doctor-json");
+    let marker = scratch.path("first-started");
+    let mut first = scratch.start(&with(&["--alone", "a", "--"], &busy(&marker, 20)));
+    wait_for(&marker);
+
+    let out = scratch.run(&["doctor", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        data["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["ok"] == true)
+    );
+    assert_eq!(data["now"]["resources"][0]["name"], "a");
+    assert_eq!(data["now"]["resources"][0]["holders"][0]["pid"], first.id());
+    assert!(data["guide"].as_str().unwrap().contains("--alone"));
+
+    first.kill().unwrap();
+    first.wait().unwrap();
+}
+
+#[test]
+fn doctor_exits_1_when_a_check_fails() {
+    let scratch = Scratch::new("doctor-bad");
+    fs::write(scratch.path("config.toml"), "[limits]\na = lots\n").unwrap();
+    let out = scratch.run(&["doctor"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("FAIL  limits") && text.contains("What to do:"),
+        "{text}"
+    );
+}
