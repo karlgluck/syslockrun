@@ -19,7 +19,10 @@ impl Scratch {
 
     fn tool(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_syslockrun"));
-        command.env("SYSLOCKRUN_DIR", &self.0).args(args);
+        command
+            .env("SYSLOCKRUN_DIR", &self.0)
+            .env_remove("SYSLOCKRUN_HELD")
+            .args(args);
         command
     }
 
@@ -399,4 +402,90 @@ fn the_waiting_line_names_the_holder() {
 
     first.kill().unwrap();
     first.wait().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn the_command_is_told_what_is_held() {
+    let scratch = Scratch::new("told");
+    let out = scratch.run(&[
+        "--alone",
+        "ubt",
+        "--share",
+        "machine",
+        "--",
+        "cmd",
+        "/c",
+        "echo %SYSLOCKRUN_HELD%",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "machine:share,ubt:alone"
+    );
+}
+
+/// An inner run asks for what the outer run holds, plus one more. With a zero timeout it
+/// would exit 124 if it tried to take the outer run's resources again.
+#[cfg(windows)]
+#[test]
+fn a_run_inside_another_does_not_wait_for_its_parent() {
+    let scratch = Scratch::new("nested");
+    let tool = env!("CARGO_BIN_EXE_syslockrun");
+    let out = scratch.run(&[
+        "--alone",
+        "ubt",
+        "--share",
+        "machine",
+        "--",
+        tool,
+        "--timeout",
+        "0",
+        "--alone",
+        "ubt",
+        "--share",
+        "machine",
+        "--alone",
+        "desktop",
+        "--",
+        "cmd",
+        "/c",
+        "echo %SYSLOCKRUN_HELD%& exit 5",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "desktop:alone,machine:share,ubt:alone"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn alone_inside_a_sharing_run_is_refused_at_once() {
+    let scratch = Scratch::new("upgrade");
+    let tool = env!("CARGO_BIN_EXE_syslockrun");
+    let out = scratch.run(&[
+        "--share", "machine", "--", tool, "--alone", "machine", "--", "cmd", "/c", "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("wait for itself"));
+}
+
+/// A run that takes nothing new holds no record of its own.
+#[cfg(windows)]
+#[test]
+fn a_fully_nested_run_is_not_listed_twice() {
+    let scratch = Scratch::new("nested-status");
+    let tool = env!("CARGO_BIN_EXE_syslockrun");
+    let out = scratch.run(&[
+        "--alone", "ubt", "--", tool, "--alone", "ubt", "--", tool, "status", "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(json.matches("\"pid\"").count(), 1, "{json}");
 }
