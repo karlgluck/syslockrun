@@ -1,5 +1,6 @@
 //! What `syslockrun status` shows: each resource that is held or waited for, and by whom.
 
+use crate::config::Limits;
 use crate::lock::Mode;
 use crate::records::{self, Kind, Record};
 use serde::Serialize;
@@ -21,6 +22,8 @@ pub struct Entry {
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Resource {
     pub name: String,
+    /// How many may share it at once, when the machine sets a limit.
+    pub limit: Option<u32>,
     pub holders: Vec<Entry>,
     pub waiters: Vec<Entry>,
 }
@@ -42,7 +45,7 @@ fn entry(record: &Record, mode: Mode, at: u64) -> Entry {
 }
 
 /// Gathers the live records under `dir` into one entry per resource, in name order.
-pub fn report(dir: &Path, at: u64) -> Report {
+pub fn report(dir: &Path, limits: &Limits, at: u64) -> Report {
     let mut by_name: BTreeMap<String, Resource> = BTreeMap::new();
     for kind in [Kind::Holding, Kind::Waiting] {
         for record in records::read(dir, kind) {
@@ -51,6 +54,7 @@ pub fn report(dir: &Path, at: u64) -> Report {
                     .entry(want.name.clone())
                     .or_insert_with(|| Resource {
                         name: want.name.clone(),
+                        limit: limits.get(&want.name).copied(),
                         holders: Vec::new(),
                         waiters: Vec::new(),
                     });
@@ -89,6 +93,9 @@ pub fn text(report: &Report) -> String {
     let mut out = String::new();
     for resource in &report.resources {
         out.push_str(&resource.name);
+        if let Some(limit) = resource.limit {
+            out.push_str(&format!("  (shared by at most {limit})"));
+        }
         out.push('\n');
         for holder in &resource.holders {
             let lead = match holder.mode {
@@ -133,7 +140,7 @@ mod tests {
     #[test]
     fn nothing_held_says_so() {
         let dir = std::env::temp_dir().join(format!("syslockrun-st-none-{}", std::process::id()));
-        let report = report(&dir, 0);
+        let report = report(&dir, &Limits::new(), 0);
         assert!(report.resources.is_empty());
         assert_eq!(text(&report), "Nothing is held or waited for.\n");
     }
@@ -149,12 +156,12 @@ mod tests {
         let _b = records::post(&dir, Kind::Holding, &cook).unwrap();
         let _c = records::post(&dir, Kind::Waiting, &timing).unwrap();
 
-        let report = report(&dir, 220);
+        let report = report(&dir, &Limits::from([("machine".to_string(), 2)]), 220);
         let names: Vec<&str> = report.resources.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["machine", "ubt"]);
         assert_eq!(
             text(&report),
-            "machine\n\
+            "machine  (shared by at most 2)\n\
              \x20 shared by pid 1 for 2m: job1.bat  (in D:/repos/proj)\n\
              \x20 shared by pid 2 for 1m: job2.bat  (in D:/repos/proj)\n\
              \x20 waiting to have it alone: pid 3 for 1m: job3.bat  (in D:/repos/proj)\n\
@@ -163,6 +170,8 @@ mod tests {
         );
 
         let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["resources"][0]["limit"], 2);
+        assert!(json["resources"][1]["limit"].is_null());
         assert_eq!(json["resources"][0]["waiters"][0]["pid"], 3);
         assert_eq!(json["resources"][0]["waiters"][0]["mode"], "alone");
         assert_eq!(json["resources"][1]["holders"][0]["seconds"], 120);

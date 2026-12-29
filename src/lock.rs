@@ -4,6 +4,7 @@
 //! says who has the resource. The gate is held by a job that is waiting to have the
 //! resource alone, so that new sharers wait behind it instead of starving it.
 
+use crate::config::Limits;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -75,15 +76,30 @@ pub fn normalize_wants(mut wants: Vec<Want>) -> Result<Vec<Want>, String> {
 /// The folder that holds every resource's files.
 pub struct Store {
     dir: PathBuf,
+    /// How many may share each limited resource at once.
+    limits: Limits,
 }
 
 impl Store {
-    pub fn open(dir: &Path) -> io::Result<Store> {
+    pub fn open(dir: &Path, limits: Limits) -> io::Result<Store> {
         fs::create_dir_all(dir.join("locks"))?;
         fs::create_dir_all(dir.join("gates"))?;
+        fs::create_dir_all(dir.join("slots"))?;
         Ok(Store {
             dir: dir.to_path_buf(),
+            limits,
         })
+    }
+
+    /// Takes one of a limited resource's slots, if one is free.
+    fn free_slot(&self, name: &str, limit: u32) -> io::Result<Option<File>> {
+        for number in 0..limit {
+            let slot = self.file("slots", &format!("{name}.{number}"))?;
+            if try_file(&slot, Mode::Alone)? {
+                return Ok(Some(slot));
+            }
+        }
+        Ok(None)
     }
 
     fn file(&self, kind: &str, name: &str) -> io::Result<File> {
@@ -159,7 +175,15 @@ impl<'a> Taker<'a> {
                 Mode::Share => {
                     // A sharer passes the gate only while nobody is waiting to be alone.
                     let gate = self.store.file("gates", &want.name)?;
-                    try_file(&gate, Mode::Share)? && try_file(&lock, Mode::Share)?
+                    let mut got = try_file(&gate, Mode::Share)? && try_file(&lock, Mode::Share)?;
+                    if got && let Some(limit) = self.store.limits.get(&want.name) {
+                        // A limited resource is shared by at most as many as it has slots.
+                        match self.store.free_slot(&want.name, *limit)? {
+                            Some(slot) => files.push(slot),
+                            None => got = false,
+                        }
+                    }
+                    got
                 }
             };
             if !got {
@@ -226,7 +250,7 @@ mod tests {
             Instant::now()
         ));
         let dir = PathBuf::from(dir.to_string_lossy().replace([' ', ':', '{', '}'], ""));
-        (Store::open(&dir).unwrap(), dir)
+        (Store::open(&dir, Limits::new()).unwrap(), dir)
     }
 
     fn wants(list: &[(&str, Mode)]) -> Vec<Want> {
@@ -366,6 +390,42 @@ mod tests {
             |_| {},
         )
         .unwrap();
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_limited_resource_is_shared_by_no_more_than_its_limit() {
+        let (_, dir) = temp_store("limit");
+        let store = Store::open(&dir, Limits::from([("a".to_string(), 2)])).unwrap();
+        let one = once(&store, &[("a", Mode::Share)]).unwrap();
+        let two = once(&store, &[("a", Mode::Share)]).unwrap();
+        assert_eq!(once(&store, &[("a", Mode::Share)]).unwrap_err().name, "a");
+        // Another resource has no limit.
+        let _b = once(&store, &[("b", Mode::Share)]).unwrap();
+        let _b2 = once(&store, &[("b", Mode::Share)]).unwrap();
+        let _b3 = once(&store, &[("b", Mode::Share)]).unwrap();
+        drop(one);
+        let three = once(&store, &[("a", Mode::Share)]).unwrap();
+        // Alone still waits for every sharer.
+        assert!(once(&store, &[("a", Mode::Alone)]).is_err());
+        drop((two, three));
+        once(&store, &[("a", Mode::Alone)]).unwrap();
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_sharer_refused_a_slot_holds_nothing() {
+        let (_, dir) = temp_store("limit-nothing");
+        let store = Store::open(&dir, Limits::from([("b".to_string(), 1)])).unwrap();
+        let _b = once(&store, &[("b", Mode::Share)]).unwrap();
+        // Wants a (free) and b (full): must leave a free.
+        assert_eq!(
+            once(&store, &[("a", Mode::Alone), ("b", Mode::Share)])
+                .unwrap_err()
+                .name,
+            "b"
+        );
+        once(&store, &[("a", Mode::Alone)]).unwrap();
         fs::remove_dir_all(dir).ok();
     }
 }

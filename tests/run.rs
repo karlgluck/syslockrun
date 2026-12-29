@@ -489,3 +489,56 @@ fn a_fully_nested_run_is_not_listed_twice() {
     let json = String::from_utf8_lossy(&out.stdout);
     assert_eq!(json.matches("\"pid\"").count(), 1, "{json}");
 }
+
+/// With `a` limited to one sharer, a second sharer waits and `status` shows the limit.
+#[cfg(windows)]
+#[test]
+fn a_share_limit_from_the_config_file_is_kept() {
+    let scratch = Scratch::new("limit");
+    fs::write(scratch.path("config.toml"), "[limits]\na = 1\n").unwrap();
+    let marker = scratch.path("first-started");
+    let mut first = scratch.start(&with(&["--share", "a", "--"], &busy(&marker, 20)));
+    wait_for(&marker);
+
+    let out = scratch.run(&[
+        "--timeout",
+        "0",
+        "--share",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(124));
+    let out = scratch.run(&["status"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("a  (shared by at most 1)"), "{text}");
+
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let out = scratch.run(&[
+        "--timeout",
+        "5s",
+        "--share",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn a_config_file_that_cannot_be_understood_stops_the_run() {
+    let scratch = Scratch::new("badconfig");
+    fs::write(scratch.path("config.toml"), "[limits]\na = lots\n").unwrap();
+    let out = scratch.run(&["--share", "a", "--", "no-such-program-here"]);
+    assert_eq!(out.status.code(), Some(125));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("config.toml") && said.contains("line 2"),
+        "{said}"
+    );
+}
