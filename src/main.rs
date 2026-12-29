@@ -1,12 +1,15 @@
 mod job;
 mod lock;
+mod records;
+mod status;
 
 use lock::{Mode, Store, TakeError, Want};
+use records::{Kind, Record};
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TIMED_OUT: i32 = 124;
 const TOOL_FAILED: i32 = 125;
@@ -18,6 +21,7 @@ Run a command while holding machine-wide named locks.
 
 Usage:
   syslockrun [--alone <name>]... [--share <name>]... [--timeout <time>] -- <command> [args]...
+  syslockrun status [--json]
   syslockrun --help
   syslockrun --version
 
@@ -30,6 +34,9 @@ Options:
 A resource is any name you choose (a-z, 0-9, '.', '_', '-'). It is the same resource for
 everything on this machine that names it. Waits until it has every resource named, runs
 the command, and frees them when the command ends.
+
+Commands:
+  status            Show who holds and who waits for each resource. --json gives data.
 
 Examples:
   syslockrun --alone ubt --share machine -- build.bat   one build tool at a time
@@ -51,6 +58,9 @@ If syslockrun is killed, everything the command started is ended with it.
 enum Parsed {
     Help,
     Version,
+    Status {
+        json: bool,
+    },
     Run {
         wants: Vec<Want>,
         timeout: Option<Duration>,
@@ -96,6 +106,13 @@ fn option_value(
 }
 
 fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
+    if args.first().is_some_and(|first| first == "status") {
+        return match &args[1..] {
+            [] => Ok(Parsed::Status { json: false }),
+            [flag] if flag == "--json" => Ok(Parsed::Status { json: true }),
+            _ => Err("status takes only --json".to_string()),
+        };
+    }
     let mut wants = Vec::new();
     let mut timeout = None;
     let mut args = args.into_iter();
@@ -165,6 +182,89 @@ fn store_dir() -> PathBuf {
     }
 }
 
+/// Says what a waiting run is waiting for, and says it again when that changes.
+struct Announcer<'a> {
+    dir: &'a Path,
+    said: Option<(Want, Vec<u32>)>,
+    looked: Option<Instant>,
+}
+
+impl<'a> Announcer<'a> {
+    /// How often a waiting run looks again at who is in its way.
+    const LOOK_EVERY: Duration = Duration::from_secs(2);
+
+    fn new(dir: &'a Path) -> Announcer<'a> {
+        Announcer {
+            dir,
+            said: None,
+            looked: None,
+        }
+    }
+
+    fn tell(&mut self, want: &Want) {
+        let same_resource = self.said.as_ref().is_some_and(|(said, _)| said == want);
+        let fresh = self
+            .looked
+            .is_some_and(|at| at.elapsed() < Self::LOOK_EVERY);
+        if same_resource && fresh {
+            return;
+        }
+        self.looked = Some(Instant::now());
+        let (lines, pids) = in_the_way(self.dir, want, std::process::id(), records::now());
+        let now = (want.clone(), pids);
+        if self.said.as_ref() != Some(&now) {
+            eprintln!("syslockrun: waiting for {want}");
+            for line in lines {
+                eprintln!("syslockrun:   {line}");
+            }
+            self.said = Some(now);
+        }
+    }
+}
+
+/// Who stands between a run and `want`: the holders, or else those waiting to have it alone.
+fn in_the_way(dir: &Path, want: &Want, me: u32, at: u64) -> (Vec<String>, Vec<u32>) {
+    let mut lines = Vec::new();
+    let mut pids = Vec::new();
+    for record in records::read(dir, Kind::Holding) {
+        let lead = match record.mode_of(&want.name) {
+            Some(Mode::Alone) => "held alone by",
+            Some(Mode::Share) => "shared by",
+            None => continue,
+        };
+        lines.push(format!("{lead} {}", records::describe(&record, at)));
+        pids.push(record.pid);
+    }
+    if lines.is_empty() {
+        for record in records::read(dir, Kind::Waiting) {
+            if record.pid != me && record.mode_of(&want.name) == Some(Mode::Alone) {
+                lines.push(format!(
+                    "behind {}, which is waiting to have it alone",
+                    records::describe(&record, at)
+                ));
+                pids.push(record.pid);
+            }
+        }
+    }
+    (lines, pids)
+}
+
+fn show_status(json: bool) -> i32 {
+    let report = status::report(&store_dir(), records::now());
+    if json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("syslockrun: cannot write the status: {e}");
+                return TOOL_FAILED;
+            }
+        }
+    } else {
+        print!("{}", status::text(&report));
+    }
+    0
+}
+
 fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i32 {
     let dir = store_dir();
     let store = match Store::open(&dir) {
@@ -178,9 +278,18 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
         }
     };
 
-    let held = match lock::take(&store, wants, timeout, |want| {
-        eprintln!("syslockrun: waiting for {want}");
-    }) {
+    let mut me = Record::for_this_run(&wants, &command);
+    let mut waiting = None;
+    let mut announcer = Announcer::new(&dir);
+    let taken = lock::take(&store, wants, timeout, |want| {
+        if waiting.is_none() {
+            // Records are for people; a run goes on without one.
+            waiting = records::post(&dir, Kind::Waiting, &me).ok();
+        }
+        announcer.tell(want);
+    });
+    drop(waiting);
+    let held = match taken {
         Ok(held) => held,
         Err(TakeError::TimedOut(want)) => {
             eprintln!("syslockrun: gave up waiting for {want}; the command was not run");
@@ -191,6 +300,8 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
             return TOOL_FAILED;
         }
     };
+    me.since = records::now();
+    let holding = records::post(&dir, Kind::Holding, &me).ok();
 
     let tie = match job::Tie::new() {
         Ok(tie) => Some(tie),
@@ -217,6 +328,7 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
         }
     };
 
+    drop(holding);
     drop(held);
     if let Some(tie) = tie {
         tie.release();
@@ -239,6 +351,7 @@ fn main() {
             println!("syslockrun {}", env!("CARGO_PKG_VERSION"));
             0
         }
+        Ok(Parsed::Status { json }) => show_status(json),
         Ok(Parsed::Run {
             wants,
             timeout,
@@ -312,6 +425,56 @@ mod tests {
             assert_eq!(parse(args(&[spelling])).unwrap(), Parsed::Help);
         }
         assert_eq!(parse(args(&["--version"])).unwrap(), Parsed::Version);
+    }
+
+    #[test]
+    fn status_is_parsed() {
+        assert_eq!(
+            parse(args(&["status"])).unwrap(),
+            Parsed::Status { json: false }
+        );
+        assert_eq!(
+            parse(args(&["status", "--json"])).unwrap(),
+            Parsed::Status { json: true }
+        );
+        assert!(parse(args(&["status", "--yaml"])).is_err());
+    }
+
+    #[test]
+    fn the_waiting_message_names_who_is_in_the_way() {
+        let dir = std::env::temp_dir().join(format!("syslockrun-way-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let want = Want {
+            name: "a".into(),
+            mode: Mode::Share,
+        };
+        let record = |pid, mode| Record {
+            pid,
+            wants: vec![Want {
+                name: "a".into(),
+                mode,
+            }],
+            command: "build.bat".into(),
+            cwd: String::new(),
+            since: 100,
+        };
+        assert_eq!(in_the_way(&dir, &want, 1, 160), (vec![], vec![]));
+
+        // With no holder on record, a run waiting to be alone is what is in the way.
+        let _waiter = records::post(&dir, Kind::Waiting, &record(5, Mode::Alone)).unwrap();
+        let _me = records::post(&dir, Kind::Waiting, &record(1, Mode::Alone)).unwrap();
+        let (lines, pids) = in_the_way(&dir, &want, 1, 160);
+        assert_eq!(pids, [5]);
+        assert_eq!(
+            lines,
+            ["behind pid 5 for 1m: build.bat, which is waiting to have it alone"]
+        );
+
+        let _holder = records::post(&dir, Kind::Holding, &record(9, Mode::Alone)).unwrap();
+        let (lines, pids) = in_the_way(&dir, &want, 1, 160);
+        assert_eq!(pids, [9]);
+        assert_eq!(lines, ["held alone by pid 9 for 1m: build.bat"]);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! says who has the resource. The gate is held by a job that is waiting to have the
 //! resource alone, so that new sharers wait behind it instead of starving it.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
@@ -14,7 +15,8 @@ use std::time::{Duration, Instant};
 /// How long a waiting job sleeps between attempts.
 const RETRY: Duration = Duration::from_millis(200);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     Alone,
     Share,
@@ -30,7 +32,7 @@ impl fmt::Display for Mode {
 }
 
 /// One resource a job asks for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Want {
     pub name: String,
     pub mode: Mode,
@@ -185,7 +187,7 @@ impl From<io::Error> for TakeError {
 }
 
 /// Waits until every want is held. `timeout` of `None` waits without limit; zero tries once.
-/// `on_wait` is called when the job starts waiting and whenever the blocking resource changes.
+/// `on_wait` is called after every failed attempt with the resource that stopped it.
 pub fn take(
     store: &Store,
     wants: Vec<Want>,
@@ -194,7 +196,6 @@ pub fn take(
 ) -> Result<Held, TakeError> {
     let start = Instant::now();
     let mut taker = Taker::new(store, wants);
-    let mut last: Option<Want> = None;
     loop {
         let blocker = match taker.try_take()? {
             Ok(held) => return Ok(held),
@@ -208,10 +209,7 @@ pub fn take(
             }
             sleep = sleep.min(left);
         }
-        if last.as_ref() != Some(&blocker) {
-            on_wait(&blocker);
-            last = Some(blocker);
-        }
+        on_wait(&blocker);
         thread::sleep(sleep);
     }
 }
@@ -354,11 +352,7 @@ mod tests {
             Err(TakeError::TimedOut(want)) => assert_eq!(want.name, "a"),
             other => panic!("expected a timeout, got {other:?}"),
         }
-        assert_eq!(
-            told.len(),
-            1,
-            "the waiting line is printed once per blocker"
-        );
+        assert!(told.iter().all(|w| w.name == "a") && !told.is_empty());
         fs::remove_dir_all(dir).ok();
     }
 
