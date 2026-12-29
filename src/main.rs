@@ -1,3 +1,4 @@
+mod config;
 mod held;
 mod job;
 mod lock;
@@ -31,6 +32,11 @@ Options:
   --share <name>    Share the resource: others may share it, but nobody has it alone.
   --timeout <time>  Give up waiting after this long: 45s, 30m, 2h, or seconds as a number.
                     0 tries once. Without it, waits for as long as it takes.
+
+A machine may limit how many share a resource at once, in config.toml in the lock folder
+(%ProgramData%\\syslockrun, or the folder in SYSLOCKRUN_DIR):
+  [limits]
+  machine = 2
 
 A resource is any name you choose (a-z, 0-9, '.', '_', '-'). It is the same resource for
 everything on this machine that names it. Waits until it has every resource named, runs
@@ -255,7 +261,12 @@ fn in_the_way(dir: &Path, want: &Want, me: u32, at: u64) -> (Vec<String>, Vec<u3
 }
 
 fn show_status(json: bool) -> i32 {
-    let report = status::report(&store_dir(), records::now());
+    let dir = store_dir();
+    let limits = config::load(&dir).unwrap_or_else(|e| {
+        eprintln!("syslockrun: warning: the limits cannot be read: {e}");
+        config::Limits::new()
+    });
+    let report = status::report(&dir, &limits, records::now());
     if json {
         match serde_json::to_string_pretty(&report) {
             Ok(text) => println!("{text}"),
@@ -283,7 +294,14 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
     let told = held::format(&held::merge(&inherited, &wants));
 
     let dir = store_dir();
-    let store = match Store::open(&dir) {
+    let limits = match config::load(&dir) {
+        Ok(limits) => limits,
+        Err(e) => {
+            eprintln!("syslockrun: the limits cannot be read: {e}");
+            return TOOL_FAILED;
+        }
+    };
+    let store = match Store::open(&dir, limits) {
         Ok(store) => store,
         Err(e) => {
             eprintln!(
