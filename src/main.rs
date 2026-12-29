@@ -1,3 +1,4 @@
+mod held;
 mod job;
 mod lock;
 mod records;
@@ -52,6 +53,10 @@ Exit code:
   127  the command was not found
 
 If syslockrun is killed, everything the command started is ended with it.
+
+Inside the command, SYSLOCKRUN_HELD lists what is held, as 'machine:share,ubt:alone'.
+A script can check it and refuse to run without its lock. A syslockrun started inside
+the command does not wait for what is already held.
 ";
 
 #[derive(Debug, PartialEq)]
@@ -266,6 +271,17 @@ fn show_status(json: bool) -> i32 {
 }
 
 fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i32 {
+    // Inside another run, what that run holds is not taken again.
+    let inherited = held::parse(&std::env::var(held::VARIABLE).unwrap_or_default());
+    let wants = match held::still_to_take(&inherited, wants) {
+        Ok(wants) => wants,
+        Err(message) => {
+            eprintln!("syslockrun: {message}");
+            return TOOL_FAILED;
+        }
+    };
+    let told = held::format(&held::merge(&inherited, &wants));
+
     let dir = store_dir();
     let store = match Store::open(&dir) {
         Ok(store) => store,
@@ -301,7 +317,11 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
         }
     };
     me.since = records::now();
-    let holding = records::post(&dir, Kind::Holding, &me).ok();
+    let holding = if me.wants.is_empty() {
+        None
+    } else {
+        records::post(&dir, Kind::Holding, &me).ok()
+    };
 
     let tie = match job::Tie::new() {
         Ok(tie) => Some(tie),
@@ -315,7 +335,11 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
     job::leave_interrupts_to_the_command();
 
     let name = command[0].to_string_lossy().into_owned();
-    let code = match Command::new(&command[0]).args(&command[1..]).status() {
+    let code = match Command::new(&command[0])
+        .args(&command[1..])
+        .env(held::VARIABLE, told)
+        .status()
+    {
         // A command ended by a signal has no code; report it as a plain failure.
         Ok(status) => status.code().unwrap_or(1),
         Err(e) if e.kind() == ErrorKind::NotFound => {
