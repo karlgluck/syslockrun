@@ -1,0 +1,317 @@
+//! Runs the real program against a scratch lock folder.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+/// A scratch lock folder, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("syslockrun-it-{tag}-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn tool(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syslockrun"));
+        command.env("SYSLOCKRUN_DIR", &self.0).args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.tool(args).stdin(Stdio::null()).output().unwrap()
+    }
+
+    fn start(&self, args: &[&str]) -> Child {
+        self.tool(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn wait_for(path: &Path) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{path:?} never appeared"
+        );
+        sleep(Duration::from_millis(50));
+    }
+}
+
+/// A command that writes `marker` and then stays busy for about `seconds`.
+#[cfg(windows)]
+fn busy(marker: &Path, seconds: u32) -> Vec<String> {
+    vec![
+        "cmd".into(),
+        "/c".into(),
+        format!(
+            "echo x> {} & ping -n {} 127.0.0.1 >nul",
+            marker.display(),
+            seconds + 1
+        ),
+    ]
+}
+
+fn with<'a>(head: &[&'a str], tail: &'a [String]) -> Vec<&'a str> {
+    head.iter()
+        .copied()
+        .chain(tail.iter().map(String::as_str))
+        .collect()
+}
+
+#[test]
+fn help_is_printed() {
+    let scratch = Scratch::new("help");
+    let out = scratch.run(&["--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("--alone") && text.contains("--share") && text.contains("124"));
+}
+
+#[test]
+fn a_wrong_call_exits_125_with_a_reason() {
+    let scratch = Scratch::new("usage");
+    let out = scratch.run(&["build.bat"]);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("after '--'"));
+}
+
+#[test]
+fn a_missing_command_exits_127() {
+    let scratch = Scratch::new("missing");
+    let out = scratch.run(&["--alone", "a", "--", "no-such-program-here"]);
+    assert_eq!(out.status.code(), Some(127));
+}
+
+#[cfg(windows)]
+#[test]
+fn the_exit_code_and_output_are_the_commands() {
+    let scratch = Scratch::new("code");
+    let out = scratch.run(&["--alone", "a", "--", "cmd", "/c", "echo hello& exit 7"]);
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_batch_file_gets_its_arguments_unchanged() {
+    let scratch = Scratch::new("batch");
+    let batch = scratch.path("show.bat");
+    fs::write(
+        &batch,
+        "@echo off\r\necho [%~1] [%~2] [%~3]\r\nexit /b 3\r\n",
+    )
+    .unwrap();
+    let out = scratch.run(&[
+        "--share",
+        "a",
+        "--",
+        batch.to_str().unwrap(),
+        "two words",
+        "--alone",
+        "-x=1",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "[two words] [--alone] [-x=1]"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_second_run_times_out_while_the_first_holds() {
+    let scratch = Scratch::new("timeout");
+    let marker = scratch.path("first-started");
+    let ran = scratch.path("second-ran");
+    let mut first = scratch.start(&with(&["--alone", "a", "--"], &busy(&marker, 20)));
+    wait_for(&marker);
+
+    let touch = format!("echo x> {}", ran.display());
+    let out = scratch.run(&["--timeout", "1s", "--share", "a", "--", "cmd", "/c", &touch]);
+    assert_eq!(out.status.code(), Some(124));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("waiting for a (share)"), "said: {said}");
+    assert!(!ran.exists(), "the command must not run after a timeout");
+
+    first.kill().unwrap();
+    first.wait().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_second_run_waits_and_then_runs() {
+    let scratch = Scratch::new("wait");
+    let marker = scratch.path("first-started");
+    let mut first = scratch.start(&with(&["--alone", "a", "--"], &busy(&marker, 3)));
+    wait_for(&marker);
+
+    let start = Instant::now();
+    let out = scratch.run(&[
+        "--timeout",
+        "30s",
+        "--alone",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        start.elapsed() > Duration::from_secs(1),
+        "the second run should have waited for the first"
+    );
+    assert!(first.wait().unwrap().success());
+}
+
+#[cfg(windows)]
+#[test]
+fn sharers_run_together() {
+    let scratch = Scratch::new("share");
+    let marker = scratch.path("first-started");
+    let mut first = scratch.start(&with(&["--share", "a", "--"], &busy(&marker, 20)));
+    wait_for(&marker);
+
+    let out = scratch.run(&[
+        "--timeout",
+        "0",
+        "--share",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let out = scratch.run(&[
+        "--timeout",
+        "0",
+        "--alone",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(124));
+
+    first.kill().unwrap();
+    first.wait().unwrap();
+}
+
+/// The holder is killed while its command runs a second, inner run that holds `inner`.
+/// The inner run and its command must be ended too, which shows as `inner` coming free.
+#[cfg(windows)]
+#[test]
+fn killing_the_holder_ends_what_it_started_and_frees_the_locks() {
+    let scratch = Scratch::new("kill");
+    let marker = scratch.path("inner-started");
+    let mut inner: Vec<String> = [env!("CARGO_BIN_EXE_syslockrun"), "--alone", "inner", "--"]
+        .map(String::from)
+        .to_vec();
+    inner.extend(busy(&marker, 60));
+    let mut outer = scratch.start(&with(&["--alone", "outer", "--"], &inner));
+    wait_for(&marker);
+
+    let held = scratch.run(&[
+        "--timeout",
+        "0",
+        "--alone",
+        "inner",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(
+        held.status.code(),
+        Some(124),
+        "the inner run should hold its lock"
+    );
+
+    outer.kill().unwrap();
+    outer.wait().unwrap();
+
+    for name in ["outer", "inner"] {
+        let out = scratch.run(&[
+            "--timeout",
+            "5s",
+            "--alone",
+            name,
+            "--",
+            "cmd",
+            "/c",
+            "exit 0",
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{name} should be free after the kill"
+        );
+    }
+}
+
+/// When the command ends on its own, what it left running is not ended.
+#[cfg(windows)]
+#[test]
+fn a_normal_end_leaves_a_straggler_running() {
+    let scratch = Scratch::new("straggler");
+    let marker = scratch.path("straggler-started");
+    let done = scratch.path("straggler-done");
+    // `start /b` leaves a process behind that outlives the command.
+    let slow = scratch.path("slow.bat");
+    fs::write(
+        &slow,
+        format!(
+            "@echo off\r\necho x> {}\r\nping -n 4 127.0.0.1 >nul\r\necho x> {}\r\n",
+            marker.display(),
+            done.display()
+        ),
+    )
+    .unwrap();
+    let behind = format!("start /b {}", slow.display());
+    let out = scratch
+        .tool(&["--alone", "a", "--", "cmd", "/c", &behind])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(out.code(), Some(0));
+    wait_for(&marker);
+    assert!(!done.exists(), "the straggler should still be running");
+    // The lock is free although the straggler lives.
+    let next = scratch.run(&[
+        "--timeout",
+        "0",
+        "--alone",
+        "a",
+        "--",
+        "cmd",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(next.status.code(), Some(0));
+    wait_for(&done);
+}
