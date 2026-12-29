@@ -43,6 +43,7 @@ digit. Upper case is folded to lower.
 
 ```
 syslockrun [--alone <name>]... [--share <name>]... [--timeout <duration>] -- <command> [args]...
+syslockrun hold [--alone <name>]... [--share <name>]... [--timeout <duration>] [--owner <pid>] [--note <text>]
 syslockrun status [--json]
 syslockrun doctor [--json]
 syslockrun --help | -h | -?
@@ -76,6 +77,30 @@ syslockrun --version
   held, so a locked test run can call a locked build without waiting on itself. Asking for
   a resource alone that the parent only shares is an error, because it could never be given.
 - A person takes a resource the same way: `syslockrun --alone desktop -- <their tool>`.
+
+### Holding without a command
+
+```
+syslockrun hold [--alone <name>]... [--share <name>]... [--timeout <duration>]
+                [--owner <pid>] [--note <text>]
+```
+
+For a script that takes a lock, does its work in its own process, and lets go: there is no
+one command to wrap. `hold` waits like a run, prints one line on standard output,
+`held machine:alone,ubt:alone`, and then holds until its owner ends or it is ended itself.
+
+- The owner is the process that started it, or `--owner <pid>`. It is watched from before
+  the locks are taken, so a hold for a process that is not running holds nothing.
+- The caller starts it with its output piped, reads the line, works, and ends it. If the
+  caller dies first, the hold ends with it.
+- The caller sets `SYSLOCKRUN_HELD` to the list after `held`, so that runs it starts do
+  not wait for what is already held.
+- `--note` says what the lock is for; `status` shows it with the owner's process id.
+- A timeout exits 124 and prints nothing. Exit code 0 means the owner ended.
+
+This is how a project that already has a lock of its own (a script module with enter and
+exit calls, say) moves onto these locks without changing its callers: the module's enter
+starts a hold, and its exit ends it.
 
 ### `status`
 
@@ -162,8 +187,6 @@ the tool. A pull request that adds them is welcome.
 Each is one line until a real job asks for it:
 
 - First-come order among waiters; reordering or cancelling waiters by hand.
-- Taking an existing named mutex as well as the file lock, for projects that already have
-  one.
 - A hook that stops an agent running a build tool outside the lock.
 - A resource scoped to one checkout.
 - Locks across machines.

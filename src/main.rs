@@ -3,6 +3,7 @@ mod doctor;
 mod held;
 mod job;
 mod lock;
+mod owner;
 mod records;
 mod status;
 
@@ -24,6 +25,8 @@ Run a command while holding machine-wide named locks.
 
 Usage:
   syslockrun [--alone <name>]... [--share <name>]... [--timeout <time>] -- <command> [args]...
+  syslockrun hold [--alone <name>]... [--share <name>]... [--timeout <time>]
+                  [--owner <pid>] [--note <text>]
   syslockrun status [--json]
   syslockrun doctor [--json]
   syslockrun --help
@@ -45,6 +48,11 @@ everything on this machine that names it. Waits until it has every resource name
 the command, and frees them when the command ends.
 
 Commands:
+  hold              Hold the resources for another process instead of running a command:
+                    for a script that takes a lock, works, and lets go. Prints one line,
+                    'held <list>', once it has them, then holds until the owner ends or
+                    this process is ended. The owner is the process that started it, or
+                    --owner <pid>. --note says what the lock is for, in 'status'.
   status            Show who holds and who waits for each resource. --json gives data.
   doctor            Check that locking works here, show what is held, and print a guide
                     to using syslockrun, with a block to paste into a project's
@@ -79,6 +87,12 @@ enum Parsed {
     },
     Doctor {
         json: bool,
+    },
+    Hold {
+        wants: Vec<Want>,
+        timeout: Option<Duration>,
+        owner: Option<u32>,
+        note: Option<String>,
     },
     Run {
         wants: Vec<Want>,
@@ -137,13 +151,16 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             _ => Parsed::Doctor { json },
         });
     }
+    let hold = named == Some("hold");
     let mut wants = Vec::new();
     let mut timeout = None;
-    let mut args = args.into_iter();
+    let mut owner = None;
+    let mut note = None;
+    let mut args = args.into_iter().skip(usize::from(hold));
     let mut command: Vec<OsString> = Vec::new();
 
     while let Some(arg) = args.next() {
-        if arg == "--" {
+        if arg == "--" && !hold {
             command = args.by_ref().collect();
             break;
         }
@@ -169,6 +186,19 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             "--timeout" => {
                 timeout = Some(parse_duration(&option_value(flag, inline, &mut args)?)?);
             }
+            "--owner" if hold => {
+                let value = option_value(flag, inline, &mut args)?;
+                owner = Some(value.parse::<u32>().map_err(|_| {
+                    format!("'{value}' is not a process id: --owner takes a number")
+                })?);
+            }
+            "--note" if hold => note = Some(option_value(flag, inline, &mut args)?),
+            _ if hold => {
+                return Err(format!(
+                    "'{text}' is not an option of hold. hold runs no command: it holds until \
+                     its owner ends. See 'syslockrun --help'"
+                ));
+            }
             _ => {
                 return Err(format!(
                     "'{text}' is not an option. Put the command after '--', for example: \
@@ -178,6 +208,17 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
         }
     }
 
+    if hold {
+        if wants.is_empty() {
+            return Err("no resource named. Use --alone <name> or --share <name>".to_string());
+        }
+        return Ok(Parsed::Hold {
+            wants: lock::normalize_wants(wants)?,
+            timeout,
+            owner,
+            note,
+        });
+    }
     if command.is_empty() {
         return Err("no command given. Put it after '--', for example: \
                     syslockrun --alone ubt -- build.bat"
@@ -314,14 +355,25 @@ fn show_status(json: bool) -> i32 {
     0
 }
 
-fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i32 {
+/// What a run holds once it has its locks. Dropping it frees them.
+struct Taken {
+    /// The record goes first, so that no record outlives its lock.
+    _record: Option<records::Posted>,
+    _held: lock::Held,
+    /// Everything now held, the parent run's locks included, as the command is told it.
+    told: String,
+}
+
+/// Waits for `wants`, saying who is in the way. `what` describes this run in the records.
+/// On failure the exit code is returned, and why has been said.
+fn take_locks(wants: Vec<Want>, timeout: Option<Duration>, what: String) -> Result<Taken, i32> {
     // Inside another run, what that run holds is not taken again.
     let inherited = held::parse(&std::env::var(held::VARIABLE).unwrap_or_default());
     let wants = match held::still_to_take(&inherited, wants) {
         Ok(wants) => wants,
         Err(message) => {
             eprintln!("syslockrun: {message}");
-            return TOOL_FAILED;
+            return Err(TOOL_FAILED);
         }
     };
     let told = held::format(&held::merge(&inherited, &wants));
@@ -331,7 +383,7 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
         Ok(limits) => limits,
         Err(e) => {
             eprintln!("syslockrun: the limits cannot be read: {e}");
-            return TOOL_FAILED;
+            return Err(TOOL_FAILED);
         }
     };
     let store = match Store::open(&dir, limits) {
@@ -341,11 +393,11 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
                 "syslockrun: cannot use the lock folder {}: {e}",
                 dir.display()
             );
-            return TOOL_FAILED;
+            return Err(TOOL_FAILED);
         }
     };
 
-    let mut me = Record::for_this_run(&wants, &command);
+    let mut me = Record::for_this_run(&wants, what);
     let mut waiting = None;
     let mut announcer = Announcer::new(&dir);
     let taken = lock::take(&store, wants, timeout, |want| {
@@ -359,19 +411,64 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
     let held = match taken {
         Ok(held) => held,
         Err(TakeError::TimedOut(want)) => {
-            eprintln!("syslockrun: gave up waiting for {want}; the command was not run");
-            return TIMED_OUT;
+            eprintln!("syslockrun: gave up waiting for {want}; nothing was run or held");
+            return Err(TIMED_OUT);
         }
         Err(TakeError::Io(e)) => {
             eprintln!("syslockrun: cannot lock in {}: {e}", dir.display());
-            return TOOL_FAILED;
+            return Err(TOOL_FAILED);
         }
     };
     me.since = records::now();
-    let holding = if me.wants.is_empty() {
+    let record = if me.wants.is_empty() {
         None
     } else {
         records::post(&dir, Kind::Holding, &me).ok()
+    };
+    Ok(Taken {
+        _record: record,
+        _held: held,
+        told,
+    })
+}
+
+/// Holds the locks for another process, until it ends or this one is killed.
+fn hold(
+    wants: Vec<Want>,
+    timeout: Option<Duration>,
+    owner: Option<u32>,
+    note: Option<String>,
+) -> i32 {
+    // Watched before the locks are taken, so a wrong owner holds nothing.
+    let owner = match owner::watch(owner) {
+        Ok(owner) => owner,
+        Err(e) => {
+            eprintln!("syslockrun: cannot watch the process to hold for: {e}");
+            return TOOL_FAILED;
+        }
+    };
+    let what = match note {
+        Some(note) => format!("{note} (held for pid {})", owner.pid),
+        None => format!("held for pid {}", owner.pid),
+    };
+    let taken = match take_locks(wants, timeout, what) {
+        Ok(taken) => taken,
+        Err(code) => return code,
+    };
+    // The one line on standard output: the caller reads it to know the locks are held.
+    println!("held {}", taken.told);
+    if std::io::Write::flush(&mut std::io::stdout()).is_err() {
+        // Nobody is reading, but the owner may still be alive: go on holding.
+    }
+    owner.wait();
+    drop(taken);
+    0
+}
+
+fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i32 {
+    let taken = match take_locks(wants, timeout, records::command_line(&command)) {
+        Ok(taken) => taken,
+        Err(code) => return code,
     };
 
     let tie = match job::Tie::new() {
@@ -388,7 +485,7 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
     let name = command[0].to_string_lossy().into_owned();
     let code = match Command::new(&command[0])
         .args(&command[1..])
-        .env(held::VARIABLE, told)
+        .env(held::VARIABLE, &taken.told)
         .status()
     {
         // A command ended by a signal has no code; report it as a plain failure.
@@ -403,8 +500,7 @@ fn run(wants: Vec<Want>, timeout: Option<Duration>, command: Vec<OsString>) -> i
         }
     };
 
-    drop(holding);
-    drop(held);
+    drop(taken);
     if let Some(tie) = tie {
         tie.release();
     }
@@ -428,6 +524,12 @@ fn main() {
         }
         Ok(Parsed::Status { json }) => show_status(json),
         Ok(Parsed::Doctor { json }) => show_doctor(json),
+        Ok(Parsed::Hold {
+            wants,
+            timeout,
+            owner,
+            note,
+        }) => hold(wants, timeout, owner, note),
         Ok(Parsed::Run {
             wants,
             timeout,
@@ -560,6 +662,61 @@ mod tests {
         assert_eq!(pids, [9]);
         assert_eq!(lines, ["held alone by pid 9 for 1m: build.bat"]);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn hold_is_parsed_with_its_owner_and_note() {
+        let parsed = parse(args(&[
+            "hold",
+            "--alone",
+            "ubt",
+            "--share=machine",
+            "--timeout",
+            "0",
+            "--owner",
+            "1234",
+            "--note",
+            "full tier",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Parsed::Hold {
+                wants: vec![
+                    Want {
+                        name: "machine".into(),
+                        mode: Mode::Share
+                    },
+                    Want {
+                        name: "ubt".into(),
+                        mode: Mode::Alone
+                    },
+                ],
+                timeout: Some(Duration::ZERO),
+                owner: Some(1234),
+                note: Some("full tier".into()),
+            }
+        );
+        let plain = parse(args(&["hold", "--alone", "a"])).unwrap();
+        assert!(matches!(
+            plain,
+            Parsed::Hold {
+                owner: None,
+                note: None,
+                timeout: None,
+                ..
+            }
+        ));
+        let cases: &[&[&str]] = &[
+            &["hold"],                            // no resource
+            &["hold", "--alone", "a", "--", "x"], // hold runs no command
+            &["hold", "--alone", "a", "--owner", "me"],
+            &["hold", "--alone", "a", "build.bat"],
+            &["--alone", "a", "--owner", "1", "--", "x"], // only hold has an owner
+        ];
+        for case in cases {
+            assert!(parse(args(case)).is_err(), "{case:?} should be refused");
+        }
     }
 
     #[test]

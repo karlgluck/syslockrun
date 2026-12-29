@@ -40,6 +40,7 @@ checks that locking works on this machine, shows what is held, and prints a guid
 including a block to paste into a project's instructions for agents.
 
 ```
+syslockrun hold ...    hold locks for a script that has no one command to wrap
 syslockrun status      who holds and who waits
 syslockrun --help      every option and exit code
 ```
